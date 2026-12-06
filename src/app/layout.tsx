@@ -14,23 +14,48 @@ const geistMono = Geist_Mono({
   subsets: ['latin'],
 });
 
+const SITE_URL = 'https://authorize.universalprofile.cloud';
+const TITLE = 'Authorize';
+const DESCRIPTION = 'Give access or add custom controller keys on your Universal Profile.';
+
 export const metadata: Metadata = {
-  title: 'Universal Profile Authorize',
-  description: 'Authorize new controllers for your Universal Profile. Securely authorize new controllers for your LUKSO Universal Profile.',
-  keywords: ['LUKSO', 'Universal Profile', 'UP', 'import', 'wallet', 'blockchain', 'migration'],
+  metadataBase: new URL(SITE_URL),
+  title: TITLE,
+  description: DESCRIPTION,
+  applicationName: TITLE,
+  keywords: ['LUKSO', 'Universal Profile', 'UP', 'authorize', 'controller', 'permissions', 'LSP6'],
   openGraph: {
-    title: 'Universal Profile Authorize',
-    description: 'Authorize new controllers for your Universal Profile',
+    title: TITLE,
+    description: DESCRIPTION,
+    url: '/',
+    siteName: TITLE,
     type: 'website',
+    images: [
+      {
+        url: '/og-image.png',
+        width: 1200,
+        height: 630,
+        alt: 'Authorize: give access or add custom controller keys on your Universal Profile',
+      },
+    ],
   },
   twitter: {
     card: 'summary_large_image',
-    title: 'Universal Profile Authorize',
-    description: 'Authorize new controllers for your Universal Profile',
+    title: TITLE,
+    description: DESCRIPTION,
+    images: ['/og-image.png'],
   },
   icons: {
-    icon: '/icon.png',
-    apple: '/apple-touch-icon.png',
+    icon: [
+      { url: '/favicon.ico', sizes: '48x48' },
+      { url: '/icon.svg', type: 'image/svg+xml' },
+      { url: '/favicon-32.png', sizes: '32x32', type: 'image/png' },
+    ],
+    apple: [{ url: '/apple-touch-icon.png', sizes: '180x180' }],
+  },
+  manifest: '/manifest.webmanifest',
+  appleWebApp: {
+    title: TITLE,
   },
   // Links to this site carry addresses and requested permissions in the query string: never pass
   // the path or query on to other sites (only the origin, which WalletConnect's domain check uses).
