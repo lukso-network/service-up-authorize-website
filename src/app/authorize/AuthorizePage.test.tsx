@@ -15,7 +15,8 @@ const mocks = vi.hoisted(() => ({
   search: new URLSearchParams(),
   push: vi.fn(),
   buildSetDataTransaction: vi.fn(),
-  client: { waitForTransactionReceipt: vi.fn() },
+  buildRemoveControllerTransaction: vi.fn(),
+  client: { waitForTransactionReceipt: vi.fn(), getCode: vi.fn() },
 }));
 
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: mocks.push }), useSearchParams: () => mocks.search }));
@@ -25,7 +26,10 @@ vi.mock('@/components/wallet/WalletConnector', () => ({
   WalletConnectorCompact: () => null,
 }));
 vi.mock('@/components/shared/ProfileIdentityCard', () => ({ ProfileIdentityCard: ({ address }: { address: string }) => <span>{address}</span> }));
-vi.mock('@/lib/lsp6/transaction', () => ({ buildSetDataTransaction: mocks.buildSetDataTransaction, buildRemoveControllerTransaction: vi.fn() }));
+vi.mock('@/lib/lsp6/transaction', () => ({
+  buildSetDataTransaction: mocks.buildSetDataTransaction,
+  buildRemoveControllerTransaction: mocks.buildRemoveControllerTransaction,
+}));
 vi.mock('viem', async (importOriginal) => ({ ...(await importOriginal<typeof import('viem')>()), createPublicClient: () => mocks.client }));
 
 import AuthorizePage from './page';
@@ -46,8 +50,14 @@ beforeEach(() => {
   mocks.search = new URLSearchParams();
   mocks.push.mockReset();
   mocks.buildSetDataTransaction.mockReset().mockResolvedValue('0xfeed');
+  mocks.buildRemoveControllerTransaction.mockReset().mockResolvedValue({ calldata: '0xdead' });
   mocks.client.waitForTransactionReceipt.mockReset().mockReturnValue(new Promise(() => {}));
+  mocks.client.getCode.mockReset().mockResolvedValue(undefined);
 });
+
+/** The controller is checked on the network (no code = a key) before anything can be sent. */
+const controllerChecked = () =>
+  waitFor(() => expect(screen.queryByText('Checking the controller address…')).toBeNull());
 
 afterEach(() => window.history.replaceState(null, '', '/'));
 
@@ -56,6 +66,7 @@ async function enterControllerManually() {
   fireEvent.change(screen.getByLabelText('Controller Address'), { target: { value: CONTROLLER } });
   fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
   await screen.findByText('Authorize Controller');
+  await controllerChecked();
 }
 
 const openCustomTab = () => fireEvent.mouseDown(screen.getByRole('tab', { name: 'Custom' }));
@@ -146,10 +157,86 @@ describe('authorize page (plain profile/controller link)', () => {
     mocks.search = new URLSearchParams(query);
     render(<AuthorizePage />);
     await screen.findByText('Authorize Controller');
+    await controllerChecked();
     fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
     await waitFor(() => expect(mocks.wallet.sendTransaction).toHaveBeenCalled());
     expect(mocks.buildSetDataTransaction).toHaveBeenCalledWith(mocks.client, PROFILE, CONTROLLER, PERMISSION_PRESETS.STANDARD_WALLET, undefined, undefined);
     expect(mocks.wallet.sendTransaction).toHaveBeenCalledWith({ to: PROFILE, data: '0xfeed', chainId: 42 });
+  });
+});
+
+describe('authorize page: controller validation', () => {
+  const openLink = async (controller: string) => {
+    const query = `profile=${PROFILE}&controller=${controller}&network=mainnet`;
+    window.history.replaceState(null, '', `/authorize?${query}`);
+    mocks.search = new URLSearchParams(query);
+    render(<AuthorizePage />);
+  };
+
+  it('refuses a link whose controller is the zero address', async () => {
+    await openLink('0x0000000000000000000000000000000000000000');
+    expect(await screen.findByText('Invalid authorization link. Please check and try again.')).toBeInTheDocument();
+  });
+
+  it('refuses a link whose controller is the profile itself', async () => {
+    await openLink(PROFILE);
+    expect(await screen.findByText('Invalid authorization link. Please check and try again.')).toBeInTheDocument();
+  });
+
+  const removeController = async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Controller Key' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'I Understand, Continue' }));
+    fireEvent.change(await screen.findByLabelText('Type REMOVE to confirm'), { target: { value: 'REMOVE' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Controller Key' }));
+    await waitFor(() => expect(mocks.wallet.sendTransaction).toHaveBeenCalled());
+    expect(mocks.buildRemoveControllerTransaction).toHaveBeenCalledWith(mocks.client, PROFILE, CONTROLLER);
+    expect(mocks.wallet.sendTransaction).toHaveBeenCalledWith({ to: PROFILE, data: '0xdead', chainId: 42 });
+    expect(mocks.buildSetDataTransaction).not.toHaveBeenCalled();
+  };
+
+  it('blocks authorizing a contract controller from a link, but lets the owner remove it', async () => {
+    mocks.client.getCode.mockResolvedValue('0x6080');
+    await openLink(CONTROLLER);
+    expect(await screen.findByText(/is a smart contract/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Authorize' })).toBeDisabled();
+    expect(mocks.client.getCode).toHaveBeenCalledWith({ address: CONTROLLER });
+    await removeController();
+  });
+
+  it.each([
+    ['failed', () => mocks.client.getCode.mockRejectedValue(new Error('fetch failed')), /Could not check the controller address/],
+    ['is pending', () => mocks.client.getCode.mockReturnValue(new Promise(() => {})), /Checking the controller address/],
+  ])('allows removal, not authorizing, when the contract check %s', async (_name, setup, text) => {
+    setup();
+    await openLink(CONTROLLER);
+    expect(await screen.findByText(text)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Authorize' })).toBeDisabled();
+    await removeController();
+  });
+
+  it('blocks when the check fails and lets the user check again', async () => {
+    mocks.client.getCode.mockRejectedValueOnce(new Error('fetch failed'));
+    await openLink(CONTROLLER);
+    expect(await screen.findByText(/Could not check the controller address/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Authorize' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Authorize' })).toBeEnabled());
+  });
+
+  it('refuses a zero address in manual entry', () => {
+    render(<AuthorizePage />);
+    fireEvent.change(screen.getByLabelText('Controller Address'), { target: { value: '0x0000000000000000000000000000000000000000' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(screen.getByText(/zero address/)).toBeInTheDocument();
+    expect(screen.queryByText('Authorize Controller')).toBeNull();
+  });
+
+  it('blocks a manual controller equal to the connected profile', async () => {
+    render(<AuthorizePage />);
+    fireEvent.change(screen.getByLabelText('Controller Address'), { target: { value: PROFILE } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(await screen.findByText(/is the profile address itself/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Authorize' })).toBeDisabled();
   });
 });
 

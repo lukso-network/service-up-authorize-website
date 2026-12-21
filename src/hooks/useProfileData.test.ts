@@ -34,6 +34,10 @@ describe('useProfileData', () => {
       name: 'testuser',
       fullName: 'Test User',
       profileImages: [{ width: 200, src: 'ipfs://...', url: 'https://example.com/avatar.jpg', verified: true }],
+      description: null,
+      backgroundImages: [],
+      tags: [],
+      links: [],
     };
 
     mockedGetProfile.mockResolvedValue(mockProfile);
