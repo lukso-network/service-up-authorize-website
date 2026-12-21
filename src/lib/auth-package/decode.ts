@@ -1,4 +1,5 @@
 import type { AuthorizationPackage } from '@/types/auth-package';
+import { checkControllerFormat } from '@/lib/controller/validate';
 
 /**
  * Simple checksum for validation
@@ -18,6 +19,16 @@ function calculateChecksum(data: string): string {
  */
 function isValidAddress(address: string): address is `0x${string}` {
   return /^0x[a-fA-F0-9]{40}$/.test(address);
+}
+
+/**
+ * The network-free controller checks (shared validator): refuses the zero address and a
+ * controller equal to the profile. The contract check runs on the /authorize page.
+ */
+function isAcceptableController(profileAddress: string, controllerAddress: string): boolean {
+  const check = checkControllerFormat(controllerAddress, profileAddress);
+  if (!check.ok) console.error('Invalid controller in authorization link:', check.reason);
+  return check.ok;
 }
 
 function isNetwork(value: unknown): value is 'mainnet' | 'testnet' {
@@ -59,6 +70,7 @@ export function decodeAuthPackage(
       console.error('Invalid address format');
       return null;
     }
+    if (!isAcceptableController(data.profileAddress, data.controllerAddress)) return null;
 
     // An unknown network is refused, never treated as mainnet
     if (!isNetwork(data.network)) {
@@ -105,6 +117,7 @@ export function decodeCompactCode(code: string): AuthorizationPackage | null {
       console.error('Invalid address format');
       return null;
     }
+    if (!isAcceptableController(authPackage.profileAddress, authPackage.controllerAddress)) return null;
     
     return authPackage;
   } catch (error) {
@@ -131,6 +144,7 @@ export function extractAuthPackageFromURL(url: URL | string): AuthorizationPacka
       console.error('Invalid address format in URL params');
       return null;
     }
+    if (!isAcceptableController(profile, controller)) return null;
     
     // A present but unknown network is refused; a missing one keeps the original default (mainnet)
     if (network !== null && !isNetwork(network)) {

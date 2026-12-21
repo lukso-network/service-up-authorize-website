@@ -61,17 +61,20 @@ test.describe('Home Page', () => {
 });
 
 test.describe('Target Page', () => {
-  test('should display connect wallet UI', async ({ page }) => {
+  test('should display the start options without a UP Browser Extension', async ({ page }) => {
     await page.goto('/target');
     
-    await expect(page.getByText('Connect Your New Wallet')).toBeVisible();
+    await expect(page.getByText('Set Up Your New Device')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Connect Wallet' })).toBeVisible();
+    // No extension in this browser: the install hint links to universalprofile.app
+    await expect(page.getByText('UP Browser Extension not found')).toBeVisible();
+    await expect(page.getByRole('link', { name: 'universalprofile.app' })).toHaveAttribute('href', 'https://universalprofile.app');
   });
 
   test('should show step indicator', async ({ page }) => {
     await page.goto('/target');
     
-    await expect(page.locator('p').filter({ hasText: /^Connect$/ })).toBeVisible();
+    await expect(page.locator('p').filter({ hasText: /^Start$/ })).toBeVisible();
     await expect(page.locator('p').filter({ hasText: /^Search$/ })).toBeVisible();
     await expect(page.locator('p').filter({ hasText: /^Share$/ })).toBeVisible();
   });

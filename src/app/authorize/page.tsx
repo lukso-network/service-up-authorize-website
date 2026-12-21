@@ -28,6 +28,7 @@ import { shortenAddress } from '@/lib/utils/format';
 import { chainLabel, lukso, luksoTestnet } from '@/lib/utils/chains';
 import { CHAIN_IDS, getEndpoints } from '@/constants/endpoints';
 import { authorizeLinkMode } from '@/lib/agent-request/parse';
+import { checkControllerFormat, validateControllerAddress, type ControllerCheck } from '@/lib/controller/validate';
 import { AgentAuthorizeFlow } from '@/components/agent/AgentAuthorizeFlow';
 import { PERMISSION_PRESETS, getActivePermissions, PERMISSION_LABELS, PERMISSIONS } from '@/constants/permissions';
 import { buildRemoveControllerTransaction, buildSetDataTransaction } from '@/lib/lsp6/transaction';
@@ -39,7 +40,7 @@ import {
   type DataKeyEntry,
 } from '@/lib/lsp6/allowedCalls';
 import type { AuthorizationPackage } from '@/types/auth-package';
-import type { Hex } from 'viem';
+import { zeroAddress, type Hex } from 'viem';
 
 function AuthorizeContent() {
   const router = useRouter();
@@ -72,6 +73,10 @@ function AuthorizeContent() {
   const [manualControllerAddress, setManualControllerAddress] = useState('');
   const [isManualEntry, setIsManualEntry] = useState(false);
   const [manualEntryError, setManualEntryError] = useState<string | null>(null);
+
+  // Controller validation (shared validator): keyed by what was checked, so a stale result is never used
+  const [controllerCheck, setControllerCheck] = useState<{ key: string; result: ControllerCheck } | null>(null);
+  const [controllerCheckNonce, setControllerCheckNonce] = useState(0);
 
   // AllowedCalls and AllowedDataKeys state
   const [allowedCallEntries, setAllowedCallEntries] = useState<AllowedCallEntry[]>([]);
@@ -109,6 +114,32 @@ function AuthorizeContent() {
       });
     }
   }, [searchParams]);
+
+  // Validate the controller once the profile and network are known (for manual entry: after connecting)
+  const controllerCheckKey =
+    authPackage && authPackage.profileAddress.toLowerCase() !== zeroAddress
+      ? `${authPackage.controllerAddress}|${authPackage.profileAddress}|${authPackage.network}|${controllerCheckNonce}`
+      : null;
+
+  useEffect(() => {
+    if (!authPackage || !controllerCheckKey) return;
+    let active = true;
+    validateControllerAddress(authPackage.controllerAddress, {
+      profileAddress: authPackage.profileAddress,
+      network: authPackage.network,
+    }).then((result) => {
+      if (active) setControllerCheck({ key: controllerCheckKey, result });
+    });
+    return () => {
+      active = false;
+    };
+  }, [authPackage, controllerCheckKey]);
+
+  const currentControllerCheck =
+    controllerCheck && controllerCheck.key === controllerCheckKey ? controllerCheck.result : null;
+  const isCheckingController = controllerCheckKey !== null && currentControllerCheck === null;
+  const controllerInvalid = currentControllerCheck !== null && !currentControllerCheck.ok ? currentControllerCheck : null;
+  const controllerBlocked = controllerCheckKey === null || isCheckingController || controllerInvalid !== null;
 
   // Watch for transaction confirmation
   useEffect(() => {
@@ -193,6 +224,10 @@ function AuthorizeContent() {
       setError('Missing authorization data or wallet connection');
       return;
     }
+    if (controllerBlocked) {
+      setError(controllerInvalid?.message ?? 'The controller address has not been checked yet.');
+      return;
+    }
 
     setTransactionAction('authorize');
     setStatus('authorizing');
@@ -256,6 +291,11 @@ function AuthorizeContent() {
       setError('Missing authorization data or wallet connection');
       return;
     }
+    if (controllerBlocked) {
+      closeRemoveConfirmation();
+      setError(controllerInvalid?.message ?? 'The controller address has not been checked yet.');
+      return;
+    }
 
     closeRemoveConfirmation();
     setTransactionAction('remove');
@@ -316,9 +356,11 @@ function AuthorizeContent() {
       return;
     }
 
-    // Check if it's a valid Ethereum address format
-    if (!/^0x[a-fA-F0-9]{40}$/.test(trimmedAddress)) {
-      setManualEntryError('Invalid address format. Must be a 42-character hex address starting with 0x');
+    // Shared controller checks that need no network (format, zero address); the profile and
+    // contract checks run once the wallet is connected and the profile is known
+    const formatCheck = checkControllerFormat(trimmedAddress);
+    if (!formatCheck.ok) {
+      setManualEntryError(formatCheck.message);
       return;
     }
 
@@ -327,7 +369,7 @@ function AuthorizeContent() {
     const manualAuthPackage: AuthorizationPackage = {
       version: 1,
       profileAddress: '0x0000000000000000000000000000000000000000' as `0x${string}`, // Placeholder, will be set from connected wallet
-      controllerAddress: trimmedAddress as `0x${string}`,
+      controllerAddress: formatCheck.address,
       requestedPermissions: PERMISSION_PRESETS.STANDARD_WALLET.toString(16),
       targetApp: {
         name: 'Manual Authorization',
@@ -701,6 +743,28 @@ function AuthorizeContent() {
                 </Alert>
               )}
 
+              {/* Controller address check (shared validator) */}
+              {isCheckingController && (
+                <p className="text-sm text-muted-foreground w-full text-center">Checking the controller address…</p>
+              )}
+              {controllerInvalid && (
+                <Alert variant="destructive" className="w-full">
+                  <AlertDescription>
+                    {controllerInvalid.message}
+                    {controllerInvalid.reason === 'unchecked' && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="mt-2"
+                        onClick={() => setControllerCheckNonce((n) => n + 1)}
+                      >
+                        Check again
+                      </Button>
+                    )}
+                  </AlertDescription>
+                </Alert>
+              )}
+
               {/* Wallet on another network than the link */}
               {wrongChainMessage && (
                 <Alert variant="destructive" className="w-full">
@@ -719,7 +783,7 @@ function AuthorizeContent() {
                 </Button>
                 <Button
                   onClick={handleAuthorize}
-                  disabled={status === 'authorizing' || activePermissions.length === 0 || !!profileMatchError || isValidatingController || wrongChain}
+                  disabled={status === 'authorizing' || activePermissions.length === 0 || !!profileMatchError || isValidatingController || wrongChain || controllerBlocked}
                   className="flex-1"
                 >
                   {isValidatingController ? 'Validating...' : status === 'authorizing' ? 'Authorizing...' : 'Authorize'}
@@ -758,7 +822,7 @@ function AuthorizeContent() {
                   setRemoveConfirmationText('');
                   setRemoveConfirmStep(1);
                 }}
-                disabled={status === 'authorizing' || !!profileMatchError || isValidatingController || wrongChain}
+                disabled={status === 'authorizing' || !!profileMatchError || isValidatingController || wrongChain || controllerBlocked}
                 className="w-full"
               >
                 Remove Controller Key

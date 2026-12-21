@@ -17,6 +17,15 @@ import { chainLabel, lukso, luksoTestnet } from '@/lib/utils/chains';
 import { getNetworkFromChainId, type NetworkId } from '@/constants/endpoints';
 import { createLogger, logAppStartup } from '@/lib/utils/debug';
 import type { LuksoConnector } from '@lukso/up-modal';
+import {
+  UP_APP_BROWSER_RDNS,
+  UP_EXTENSION_RDNS,
+  UP_PROVIDER_RDNS,
+  WALLET_ERROR,
+  errorCode,
+  isNoProfilesError,
+  type Eip1193Provider,
+} from '@/lib/wallet/upExtension';
 
 // ============================================================================
 // DEBUG LOGGING
@@ -31,10 +40,6 @@ if (typeof window !== 'undefined') {
 // ============================================================================
 // TYPES
 // ============================================================================
-
-interface EIP1193Provider {
-  request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
-}
 
 export type WalletSource = 'up-provider' | 'injected' | 'walletconnect' | null;
 
@@ -55,6 +60,15 @@ interface WalletContextState {
   walletSource: WalletSource;
   isInMiniAppContext: boolean;
   isProviderReady: boolean;
+  /**
+   * True for Universal Profile wallets (UP Browser Extension, UP! app browser, UP Provider).
+   * Their account is the profile (a contract), so it is never used as a controller.
+   */
+  isUpWallet: boolean;
+  /** Why the last connect attempt through the connect modal failed (plain English), or null. */
+  connectError: string | null;
+  /** The last connect attempt failed because the UP Browser Extension has no profile yet (-32001). */
+  extensionHasNoProfile: boolean;
   publicClient: PublicClient | null;
 }
 
@@ -71,8 +85,12 @@ interface WalletContextActions {
      */
     chainId?: number;
   }) => Promise<`0x${string}` | null>;
-  requestUpImport: (profileAddress: `0x${string}`) => Promise<{ controllerAddress: `0x${string}` } | null>;
-  isContractAddress: (address: `0x${string}`) => Promise<boolean>;
+  /**
+   * Send up_import([profileAddress]) to the connected wallet. Resolves the wallet's raw, unvalidated
+   * answer (validate it with validateControllerAddress); rejects with the wallet's error; resolves null
+   * when the connected wallet cannot be asked (nothing connected, WalletConnect).
+   */
+  requestUpImport: (profileAddress: `0x${string}`) => Promise<unknown>;
 }
 
 type WalletContextValue = WalletContextState & WalletContextActions;
@@ -117,32 +135,24 @@ function getClientMiniAppSnapshot() {
   return isInIframe();
 }
 
-async function tryUpImport(
-  provider: EIP1193Provider,
-  profileAddress: `0x${string}`,
-  providerName: string
-): Promise<{ controllerAddress: `0x${string}` } | null> {
-  try {
-    logger.log(`Trying up_import via ${providerName}...`);
-    const result = await provider.request({
-      method: 'up_import',
-      params: [profileAddress],
-    });
-
-    if (result && typeof result === 'string') {
-      logger.success(`up_import succeeded (${providerName}):`, result);
-      return { controllerAddress: result as `0x${string}` };
-    } else if (result && typeof result === 'object' && 'controllerAddress' in (result as object)) {
-      logger.success(`up_import succeeded (${providerName}):`, result);
-      return result as { controllerAddress: `0x${string}` };
-    }
-
-    logger.warn(`Unexpected up_import result format:`, result);
-  } catch (err) {
-    logger.warn(`up_import not available via ${providerName}:`, err);
+/** Text for an error the connect modal reported (on-error). */
+export function connectErrorMessage(error: unknown): string | null {
+  if (error === null || error === undefined) return null;
+  if (isNoProfilesError(error)) {
+    return 'Your UP Browser Extension has no profile yet, so it cannot connect. ' +
+      'Use "Create a new key in the UP Browser Extension" instead.';
   }
-  return null;
+  if (errorCode(error) === WALLET_ERROR.USER_REJECTED) return 'The connection was rejected in the wallet.';
+  const short =
+    typeof error === 'object' && 'shortMessage' in error && typeof (error as { shortMessage: unknown }).shortMessage === 'string'
+      ? (error as { shortMessage: string }).shortMessage
+      : error instanceof Error
+        ? error.message
+        : null;
+  return short ? `The wallet did not connect: ${short}` : 'The wallet did not connect.';
 }
+
+const UP_WALLET_CONNECTOR_IDS = new Set([UP_EXTENSION_RDNS, UP_APP_BROWSER_RDNS, UP_PROVIDER_RDNS, 'up-provider']);
 
 // ============================================================================
 // PROVIDER COMPONENT
@@ -151,9 +161,13 @@ async function tryUpImport(
 interface WalletContextProviderProps {
   children: ReactNode;
   luksoConnector: LuksoConnector;
+  /** The last error the connect modal reported (on-error), if any */
+  connectError?: unknown;
+  /** Forget connectError (on a new connect attempt or a successful connection) */
+  onClearConnectError?: () => void;
 }
 
-export function WalletContextProvider({ children, luksoConnector }: WalletContextProviderProps) {
+export function WalletContextProvider({ children, luksoConnector, connectError = null, onClearConnectError }: WalletContextProviderProps) {
   // Wagmi state (from up-modal's wagmi config)
   const {
     address: wagmiAddress,
@@ -195,8 +209,9 @@ export function WalletContextProvider({ children, luksoConnector }: WalletContex
         return;
       }
       logger.log('Wagmi connected:', wagmiAddress);
+      onClearConnectError?.();
     }
-  }, [wagmiConnected, wagmiAddress, wagmiDisconnect]);
+  }, [wagmiConnected, wagmiAddress, wagmiDisconnect, onClearConnectError]);
 
   // ========================================================================
   // COMPUTED STATE
@@ -216,10 +231,20 @@ export function WalletContextProvider({ children, luksoConnector }: WalletContex
 
   const walletSource = useMemo<WalletSource>(() => {
     if (!wagmiConnected || !wagmiConnector) return null;
-    if (wagmiConnector.id === 'up-provider') return 'up-provider';
+    if (wagmiConnector.id === UP_PROVIDER_RDNS || wagmiConnector.id === 'up-provider') return 'up-provider';
     if (wagmiConnector.type === 'walletConnect') return 'walletconnect';
     return 'injected';
   }, [wagmiConnected, wagmiConnector]);
+
+  const isUpWallet = useMemo<boolean>(() => {
+    if (!wagmiConnected || !wagmiConnector) return false;
+    if (walletSource === 'walletconnect') return false;
+    // In a mini-app iframe the injected provider is the host's UP Provider
+    return UP_WALLET_CONNECTOR_IDS.has(wagmiConnector.id) || inMiniAppContext;
+  }, [wagmiConnected, wagmiConnector, walletSource, inMiniAppContext]);
+
+  const connectErrorText = wagmiConnected ? null : connectErrorMessage(connectError);
+  const extensionHasNoProfile = !wagmiConnected && connectError !== null && isNoProfilesError(connectError);
 
   const contextAddress = useMemo<`0x${string}` | null>(() => {
     // In mini-app context, the wagmi connector may expose contextAccounts
@@ -235,11 +260,12 @@ export function WalletContextProvider({ children, luksoConnector }: WalletContex
     logger.log('=== CONNECT CALLED ===');
     manuallyDisconnected.current = false;
     setError(null);
+    onClearConnectError?.();
 
     // up-modal handles all connection types including UP Provider in iframe
     logger.log('Opening UP Modal');
     luksoConnector.showSignInModal();
-  }, [luksoConnector]);
+  }, [luksoConnector, onClearConnectError]);
 
   const disconnect = useCallback(() => {
     logger.log('=== DISCONNECT ===');
@@ -248,9 +274,10 @@ export function WalletContextProvider({ children, luksoConnector }: WalletContex
     wagmiDisconnect();
     luksoConnector.closeModal();
     setError(null);
+    onClearConnectError?.();
 
     logger.success('Disconnected');
-  }, [wagmiDisconnect, luksoConnector]);
+  }, [wagmiDisconnect, luksoConnector, onClearConnectError]);
 
   const sendTransaction = useCallback(async (params: {
     to: `0x${string}`;
@@ -315,40 +342,32 @@ export function WalletContextProvider({ children, luksoConnector }: WalletContex
    */
   const requestUpImport = useCallback(async (
     profileAddress: `0x${string}`
-  ): Promise<{ controllerAddress: `0x${string}` } | null> => {
+  ): Promise<unknown> => {
     logger.log('=== UP_IMPORT ===', { profileAddress, walletSource });
 
     if (walletSource === 'walletconnect') {
-      logger.log('WalletConnect does not support up_import — use EOA fallback');
+      // A method the WalletConnect session did not approve goes to the public RPC, not to the wallet
+      logger.log('WalletConnect does not support up_import');
+      return null;
+    }
+    if (!wagmiConnector) {
+      logger.log('up_import: no connected wallet');
       return null;
     }
 
-    // Get the raw provider from the wagmi connector
-    if (wagmiConnector) {
-      try {
-        const provider = await wagmiConnector.getProvider() as EIP1193Provider;
-        if (provider) {
-          return tryUpImport(provider, profileAddress, wagmiConnector.name);
-        }
-      } catch (err) {
-        logger.warn('Failed to get provider from connector:', err);
-      }
-    }
-
-    logger.log('up_import not available for current wallet source');
-    return null;
-  }, [walletSource, wagmiConnector]);
-
-  const isContractAddress = useCallback(async (addr: `0x${string}`): Promise<boolean> => {
-    const client = publicClient || createClientForChain(chainId ?? 4201);
+    let provider: Eip1193Provider | null = null;
     try {
-      const code = await client.getCode({ address: addr });
-      return code !== undefined && code !== '0x';
+      provider = (await wagmiConnector.getProvider()) as Eip1193Provider;
     } catch (err) {
-      logger.error('Error checking contract address:', err);
-      return false;
+      logger.warn('Failed to get provider from connector:', err);
     }
-  }, [publicClient, chainId]);
+    if (!provider || typeof provider.request !== 'function') return null;
+
+    // Errors from the wallet propagate: the caller shows them and never falls back for a UP wallet
+    const result = await provider.request({ method: 'up_import', params: [profileAddress] });
+    logger.log(`up_import answered (${wagmiConnector.name}):`, result);
+    return result;
+  }, [walletSource, wagmiConnector]);
 
   // ========================================================================
   // DEBUG LOGGING
@@ -380,15 +399,17 @@ export function WalletContextProvider({ children, luksoConnector }: WalletContex
     walletChainId,
     network,
     error,
+    connectError: connectErrorText,
     walletSource,
     isInMiniAppContext: inMiniAppContext,
     isProviderReady,
+    isUpWallet,
+    extensionHasNoProfile,
     publicClient,
     connect,
     disconnect,
     sendTransaction,
     requestUpImport,
-    isContractAddress,
   };
 
   if (!initialized) {
