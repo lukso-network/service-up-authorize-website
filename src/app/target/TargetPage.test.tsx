@@ -34,6 +34,7 @@ vi.mock('@/components/migration/QRGenerator', () => ({
 vi.mock('viem', async (importOriginal) => ({ ...(await importOriginal<typeof import('viem')>()), createPublicClient: () => mocks.client }));
 
 import TargetPage from './page';
+import { ensureWalletChain } from '@/lib/wallet/upExtension';
 
 const rpcError = (code: number, message = 'error') => Object.assign(new Error(message), { code });
 
@@ -83,6 +84,7 @@ function disconnectedWallet() {
     isInMiniAppContext: false,
     isUpWallet: false,
     extensionHasNoProfile: false,
+    ensureWalletNetwork: vi.fn().mockResolvedValue(undefined),
     requestUpImport: vi.fn(),
     disconnect: vi.fn(),
   });
@@ -185,6 +187,51 @@ describe('/target with a connected wallet', () => {
   function connected(extra: Record<string, unknown>) {
     Object.assign(mocks.wallet, { isConnected: true, network: 'mainnet', ...extra });
   }
+
+  /** A connected wallet on LUKSO Testnet, while the app's `network` still says mainnet. */
+  function connectedOnTestnet(onSwitch: 'accept' | 'refuse', extra: Record<string, unknown>) {
+    let chain = '0x1069';
+    const request = vi.fn(async ({ method }: { method: string; params?: unknown }) => {
+      if (method === 'eth_chainId') return chain;
+      if (onSwitch === 'refuse') throw rpcError(4001);
+      chain = '0x2a';
+      return null;
+    });
+    connected({
+      ensureWalletNetwork: (network: 'mainnet' | 'testnet') => ensureWalletChain({ request }, network, 'wallet'),
+      ...extra,
+    });
+    return request;
+  }
+
+  async function generate() {
+    render(<TargetPage />);
+    fireEvent.click(await screen.findByRole('button', { name: /pick profile on mainnet/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Generate Authorization Link' }));
+  }
+
+  it('wallet on another network: requests a switch, then imports', async () => {
+    const requestUpImport = vi.fn().mockResolvedValue(NEW_KEY);
+    const request = connectedOnTestnet('accept', { address: PROFILE, walletSource: 'injected', isUpWallet: true, requestUpImport });
+    await generate();
+    expect(await screen.findByTestId('controller-address')).toHaveTextContent(NEW_KEY);
+    expect(request).toHaveBeenCalledWith({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x2a' }] });
+    expect(request.mock.invocationCallOrder.at(-1)).toBeLessThan(requestUpImport.mock.invocationCallOrder[0]);
+  });
+
+  it.each([
+    ['UP extension', { address: PROFILE, walletSource: 'injected', isUpWallet: true }],
+    ['WalletConnect', { address: CONNECTED_EOA, walletSource: 'walletconnect', isUpWallet: false }],
+  ])('%s on another network: a refused switch blocks with a message and builds no link', async (_name, wallet) => {
+    const requestUpImport = vi.fn().mockResolvedValue(null);
+    connectedOnTestnet('refuse', { ...wallet, requestUpImport });
+    await generate();
+    expect(await screen.findByText('Your wallet is on LUKSO Testnet. Switch your wallet to LUKSO and try again.')).toBeInTheDocument();
+    expect(requestUpImport).not.toHaveBeenCalled();
+    expect(mocks.client.getCode).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('auth-link')).toBeNull();
+    expect(screen.queryByTestId('controller-address')).toBeNull();
+  });
 
   it('UP extension with a profile: an up_import error is shown and the connected address is not used', async () => {
     connected({

@@ -140,6 +140,9 @@ function AuthorizeContent() {
   const isCheckingController = controllerCheckKey !== null && currentControllerCheck === null;
   const controllerInvalid = currentControllerCheck !== null && !currentControllerCheck.ok ? currentControllerCheck : null;
   const controllerBlocked = controllerCheckKey === null || isCheckingController || controllerInvalid !== null;
+  // Removing only revokes access, so a contract, unchecked or still-checking controller stays removable
+  const removeBlocked =
+    !authPackage || controllerCheckKey === null || !checkControllerFormat(authPackage.controllerAddress).ok;
 
   // Watch for transaction confirmation
   useEffect(() => {
@@ -291,9 +294,9 @@ function AuthorizeContent() {
       setError('Missing authorization data or wallet connection');
       return;
     }
-    if (controllerBlocked) {
+    if (removeBlocked) {
       closeRemoveConfirmation();
-      setError(controllerInvalid?.message ?? 'The controller address has not been checked yet.');
+      setError('This controller address cannot be removed. Check the address and the connected profile.');
       return;
     }
 
@@ -751,6 +754,7 @@ function AuthorizeContent() {
                 <Alert variant="destructive" className="w-full">
                   <AlertDescription>
                     {controllerInvalid.message}
+                    {!removeBlocked && ' You can still remove this controller below.'}
                     {controllerInvalid.reason === 'unchecked' && (
                       <Button
                         variant="outline"
@@ -822,7 +826,7 @@ function AuthorizeContent() {
                   setRemoveConfirmationText('');
                   setRemoveConfirmStep(1);
                 }}
-                disabled={status === 'authorizing' || !!profileMatchError || isValidatingController || wrongChain || controllerBlocked}
+                disabled={status === 'authorizing' || !!profileMatchError || isValidatingController || wrongChain || removeBlocked}
                 className="w-full"
               >
                 Remove Controller Key

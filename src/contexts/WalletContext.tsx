@@ -14,7 +14,7 @@ import { createContext, useContext, useState, useEffect, useCallback, useMemo, u
 import { useAccount, useChainId, useDisconnect as useWagmiDisconnect, useSendTransaction, useSwitchChain } from 'wagmi';
 import { createPublicClient, http, type PublicClient } from 'viem';
 import { chainLabel, lukso, luksoTestnet } from '@/lib/utils/chains';
-import { getNetworkFromChainId, type NetworkId } from '@/constants/endpoints';
+import { CHAIN_IDS, getNetworkFromChainId, type NetworkId } from '@/constants/endpoints';
 import { createLogger, logAppStartup } from '@/lib/utils/debug';
 import type { LuksoConnector } from '@lukso/up-modal';
 import {
@@ -22,8 +22,10 @@ import {
   UP_EXTENSION_RDNS,
   UP_PROVIDER_RDNS,
   WALLET_ERROR,
+  ensureWalletChain,
   errorCode,
   isNoProfilesError,
+  wrongNetworkError,
   type Eip1193Provider,
 } from '@/lib/wallet/upExtension';
 
@@ -85,6 +87,12 @@ interface WalletContextActions {
      */
     chainId?: number;
   }) => Promise<`0x${string}` | null>;
+  /**
+   * Make sure the connected wallet really is on `network` (its own eth_chainId, not `network` above, which
+   * only knows the configured chains). Asks the wallet to switch when needed; rejects with a "switch your
+   * wallet" error when it is still on another network.
+   */
+  ensureWalletNetwork: (network: NetworkId) => Promise<void>;
   /**
    * Send up_import([profileAddress]) to the connected wallet. Resolves the wallet's raw, unvalidated
    * answer (validate it with validateControllerAddress); rejects with the wallet's error; resolves null
@@ -336,6 +344,25 @@ export function WalletContextProvider({ children, luksoConnector, connectError =
     }
   }, [isConnected, address, sendTransactionAsync, chainId, wagmiAccountChainId, wagmiChainId, switchChainAsync]);
 
+  /** The connected wallet's raw EIP-1193 provider, or null when it has none. */
+  const getConnectorProvider = useCallback(async (): Promise<Eip1193Provider | null> => {
+    if (!wagmiConnector) return null;
+    try {
+      const provider = (await wagmiConnector.getProvider()) as Eip1193Provider | undefined;
+      return provider && typeof provider.request === 'function' ? provider : null;
+    } catch (err) {
+      logger.warn('Failed to get provider from connector:', err);
+      return null;
+    }
+  }, [wagmiConnector]);
+
+  const ensureWalletNetwork = useCallback(async (required: NetworkId): Promise<void> => {
+    const provider = await getConnectorProvider();
+    if (provider) return ensureWalletChain(provider, required, 'wallet');
+    // Nothing to ask: only the chain the account reported counts
+    if (walletChainId !== CHAIN_IDS[required]) throw wrongNetworkError(walletChainId, required, 'wallet');
+  }, [getConnectorProvider, walletChainId]);
+
   /**
    * Request up_import — asks the wallet to provide a controller address.
    * Gets the raw provider from the wagmi connector.
@@ -355,19 +382,14 @@ export function WalletContextProvider({ children, luksoConnector, connectError =
       return null;
     }
 
-    let provider: Eip1193Provider | null = null;
-    try {
-      provider = (await wagmiConnector.getProvider()) as Eip1193Provider;
-    } catch (err) {
-      logger.warn('Failed to get provider from connector:', err);
-    }
-    if (!provider || typeof provider.request !== 'function') return null;
+    const provider = await getConnectorProvider();
+    if (!provider) return null;
 
     // Errors from the wallet propagate: the caller shows them and never falls back for a UP wallet
     const result = await provider.request({ method: 'up_import', params: [profileAddress] });
     logger.log(`up_import answered (${wagmiConnector.name}):`, result);
     return result;
-  }, [walletSource, wagmiConnector]);
+  }, [walletSource, wagmiConnector, getConnectorProvider]);
 
   // ========================================================================
   // DEBUG LOGGING
@@ -409,6 +431,7 @@ export function WalletContextProvider({ children, luksoConnector, connectError =
     connect,
     disconnect,
     sendTransaction,
+    ensureWalletNetwork,
     requestUpImport,
   };
 

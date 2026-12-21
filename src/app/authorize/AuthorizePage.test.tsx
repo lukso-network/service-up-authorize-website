@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   search: new URLSearchParams(),
   push: vi.fn(),
   buildSetDataTransaction: vi.fn(),
+  buildRemoveControllerTransaction: vi.fn(),
   client: { waitForTransactionReceipt: vi.fn(), getCode: vi.fn() },
 }));
 
@@ -25,7 +26,10 @@ vi.mock('@/components/wallet/WalletConnector', () => ({
   WalletConnectorCompact: () => null,
 }));
 vi.mock('@/components/shared/ProfileIdentityCard', () => ({ ProfileIdentityCard: ({ address }: { address: string }) => <span>{address}</span> }));
-vi.mock('@/lib/lsp6/transaction', () => ({ buildSetDataTransaction: mocks.buildSetDataTransaction, buildRemoveControllerTransaction: vi.fn() }));
+vi.mock('@/lib/lsp6/transaction', () => ({
+  buildSetDataTransaction: mocks.buildSetDataTransaction,
+  buildRemoveControllerTransaction: mocks.buildRemoveControllerTransaction,
+}));
 vi.mock('viem', async (importOriginal) => ({ ...(await importOriginal<typeof import('viem')>()), createPublicClient: () => mocks.client }));
 
 import AuthorizePage from './page';
@@ -46,6 +50,7 @@ beforeEach(() => {
   mocks.search = new URLSearchParams();
   mocks.push.mockReset();
   mocks.buildSetDataTransaction.mockReset().mockResolvedValue('0xfeed');
+  mocks.buildRemoveControllerTransaction.mockReset().mockResolvedValue({ calldata: '0xdead' });
   mocks.client.waitForTransactionReceipt.mockReset().mockReturnValue(new Promise(() => {}));
   mocks.client.getCode.mockReset().mockResolvedValue(undefined);
 });
@@ -178,13 +183,35 @@ describe('authorize page: controller validation', () => {
     expect(await screen.findByText('Invalid authorization link. Please check and try again.')).toBeInTheDocument();
   });
 
-  it('blocks a contract controller from a link', async () => {
+  const removeController = async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Controller Key' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'I Understand, Continue' }));
+    fireEvent.change(await screen.findByLabelText('Type REMOVE to confirm'), { target: { value: 'REMOVE' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Controller Key' }));
+    await waitFor(() => expect(mocks.wallet.sendTransaction).toHaveBeenCalled());
+    expect(mocks.buildRemoveControllerTransaction).toHaveBeenCalledWith(mocks.client, PROFILE, CONTROLLER);
+    expect(mocks.wallet.sendTransaction).toHaveBeenCalledWith({ to: PROFILE, data: '0xdead', chainId: 42 });
+    expect(mocks.buildSetDataTransaction).not.toHaveBeenCalled();
+  };
+
+  it('blocks authorizing a contract controller from a link, but lets the owner remove it', async () => {
     mocks.client.getCode.mockResolvedValue('0x6080');
     await openLink(CONTROLLER);
     expect(await screen.findByText(/is a smart contract/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Authorize' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Remove Controller Key' })).toBeDisabled();
     expect(mocks.client.getCode).toHaveBeenCalledWith({ address: CONTROLLER });
+    await removeController();
+  });
+
+  it.each([
+    ['failed', () => mocks.client.getCode.mockRejectedValue(new Error('fetch failed')), /Could not check the controller address/],
+    ['is pending', () => mocks.client.getCode.mockReturnValue(new Promise(() => {})), /Checking the controller address/],
+  ])('allows removal, not authorizing, when the contract check %s', async (_name, setup, text) => {
+    setup();
+    await openLink(CONTROLLER);
+    expect(await screen.findByText(text)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Authorize' })).toBeDisabled();
+    await removeController();
   });
 
   it('blocks when the check fails and lets the user check again', async () => {

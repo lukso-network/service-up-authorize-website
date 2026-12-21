@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { getAddress, zeroAddress } from 'viem';
 import { createKeyWithExtension, resolveConnectedController, validateCandidate, MESSAGE_NO_EXTENSION } from './resolve';
 import { CONTROLLER_MESSAGES } from './validate';
+import { wrongNetworkError } from '@/lib/wallet/upExtension';
 
 const PROFILE = getAddress('0x9a3dbca554e9f6b9257aaa24010da8377c57c17e');
 const NEW_KEY = getAddress('0x5e1c0de0f9b12c2c3ab5a9c1f1b7d0d2a6e4b3c1');
@@ -160,7 +161,50 @@ describe('createKeyWithExtension (blank UP Browser Extension)', () => {
 });
 
 describe('resolveConnectedController', () => {
-  const base = { profileAddress: PROFILE, network: 'mainnet' as const, getCode: noCode };
+  const base = {
+    profileAddress: PROFILE,
+    network: 'mainnet' as const,
+    getCode: noCode,
+    ensureNetwork: async () => {},
+  };
+
+  it.each(['up', 'eoa'] as const)('%s wallet on another network: no up_import, no fallback, no contract check', async (walletKind) => {
+    const getCode = vi.fn().mockResolvedValue(undefined);
+    const requestUpImport = vi.fn();
+    const ensureNetwork = vi.fn().mockRejectedValue(wrongNetworkError(4201, 'mainnet', 'wallet'));
+    const result = await resolveConnectedController({
+      ...base,
+      getCode,
+      walletKind,
+      connectedAddress: OTHER_EOA,
+      ensureNetwork,
+      requestUpImport,
+    });
+    expect(result).toEqual({
+      ok: false,
+      stage: 'wallet',
+      message: 'Your wallet is on LUKSO Testnet. Switch your wallet to LUKSO and try again.',
+    });
+    expect(ensureNetwork).toHaveBeenCalledWith('mainnet');
+    expect(requestUpImport).not.toHaveBeenCalled();
+    expect(getCode).not.toHaveBeenCalled();
+  });
+
+  it('generic wallet: no fallback when the network changed while up_import was pending', async () => {
+    const getCode = vi.fn().mockResolvedValue(undefined);
+    const result = await resolveConnectedController({
+      ...base,
+      getCode,
+      walletKind: 'eoa',
+      connectedAddress: OTHER_EOA,
+      ensureNetwork: vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(wrongNetworkError(8453, 'mainnet', 'wallet')),
+      requestUpImport: async () => {
+        throw rpcError(-32601, 'method not found');
+      },
+    });
+    expect(result).toMatchObject({ ok: false, stage: 'wallet' });
+    expect(getCode).not.toHaveBeenCalled();
+  });
 
   it('UP wallet: uses the up_import result', async () => {
     const result = await resolveConnectedController({

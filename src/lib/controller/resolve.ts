@@ -11,6 +11,9 @@
  * - Connected generic wallet (other injected wallets, WalletConnect): up_import
  *   when the wallet supports it, else the connected account (EOA fallback).
  *
+ * A connected wallet must be on the profile's network before up_import and
+ * before the EOA fallback; otherwise nothing is requested or used.
+ *
  * Every result goes through validateControllerAddress.
  *
  * @module lib/controller/resolve
@@ -111,6 +114,8 @@ export async function createKeyWithExtension(args: {
 /**
  * Resolve the controller for a wallet connected through the connect modal.
  *
+ * @param args.ensureNetwork - Makes sure the wallet really is on `network` (switching it when needed);
+ *   rejects with a message for the user when it is not
  * @param args.requestUpImport - Sends up_import to the connected wallet and resolves its raw result;
  *   rejects with the wallet's error; resolves null when the wallet cannot be asked at all.
  */
@@ -119,10 +124,17 @@ export async function resolveConnectedController(args: {
   profileAddress: Address;
   network: NetworkId;
   connectedAddress: Address | null;
+  ensureNetwork: (network: NetworkId) => Promise<void>;
   requestUpImport: () => Promise<unknown>;
   getCode?: GetCode;
 }): Promise<ControllerResolution> {
-  const { walletKind, profileAddress, network, connectedAddress, requestUpImport, getCode } = args;
+  const { walletKind, profileAddress, network, connectedAddress, ensureNetwork, requestUpImport, getCode } = args;
+
+  try {
+    await ensureNetwork(network);
+  } catch (err) {
+    return walletFailure(err, network);
+  }
 
   let raw: unknown = null;
   let upImportError: unknown = null;
@@ -159,6 +171,13 @@ export async function resolveConnectedController(args: {
   }
   if (!connectedAddress) {
     return { ok: false, stage: 'wallet', message: 'Connect a wallet first.' };
+  }
+  // The network may have changed while up_import was pending. An account that is a contract
+  // only on the wallet's other network would look like a key on the profile's network.
+  try {
+    await ensureNetwork(network);
+  } catch (err) {
+    return walletFailure(err, network);
   }
   return validateCandidate(connectedAddress, 'eoa_fallback', profileAddress, network, getCode);
 }

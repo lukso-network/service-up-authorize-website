@@ -105,6 +105,7 @@ export default function TargetPage() {
     isInMiniAppContext,
     isUpWallet,
     extensionHasNoProfile,
+    ensureWalletNetwork,
     requestUpImport,
     disconnect,
   } = useWallet();
@@ -280,6 +281,7 @@ export default function TargetPage() {
           profileAddress,
           network: activeNetwork,
           connectedAddress: address,
+          ensureNetwork: ensureWalletNetwork,
           requestUpImport: () => requestUpImport(profileAddress),
         });
       }
@@ -380,7 +382,7 @@ export default function TargetPage() {
           ) : (
             activeNetwork && (
               <p className="text-center text-sm text-muted-foreground">
-                Network: <span className="capitalize">{activeNetwork}</span> (from your wallet)
+                Network: <span className="capitalize">{activeNetwork}</span>
               </p>
             )
           )}

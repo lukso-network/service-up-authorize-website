@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   ensureWalletChain,
   findUpExtensionProvider,
@@ -53,6 +53,8 @@ describe('findUpExtensionProvider', () => {
 });
 
 describe('ensureWalletChain', () => {
+  afterEach(() => vi.useRealTimers());
+
   it('does nothing when the extension is already on the network', async () => {
     const request = vi.fn().mockResolvedValue('0x2a');
     await ensureWalletChain({ request }, 'mainnet');
@@ -85,9 +87,50 @@ describe('ensureWalletChain', () => {
     expect(err.message).toBe('Your UP Browser Extension is on LUKSO Testnet. Switch the extension to LUKSO and try again.');
   });
 
-  it('reports a switch that did not change the chain', async () => {
+  it('waits for an extension that reports the new chain only some time after accepting the switch', async () => {
+    vi.useFakeTimers();
+    let chain = '0x1069';
+    const request = vi.fn(async ({ method }: { method: string }) => {
+      if (method === 'eth_chainId') return chain;
+      setTimeout(() => {
+        chain = '0x2a';
+      }, 1100);
+      return null;
+    });
+    let done = false;
+    const result = ensureWalletChain({ request }, 'mainnet').then(() => {
+      done = true;
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(done).toBe(true);
+    await result;
+    expect(request.mock.calls.filter(([a]) => a.method === 'wallet_switchEthereumChain')).toHaveLength(1);
+  });
+
+  it('reports a switch that did not change the chain after about 5 seconds', async () => {
+    vi.useFakeTimers();
     const request = vi.fn(async ({ method }: { method: string }) => (method === 'eth_chainId' ? 1 : null));
-    await expect(ensureWalletChain({ request }, 'testnet')).rejects.toMatchObject({ kind: 'wrong-network' });
+    let error: unknown = null;
+    const result = ensureWalletChain({ request }, 'testnet').catch((e) => {
+      error = e;
+    });
+    await vi.advanceTimersByTimeAsync(4500);
+    expect(error).toBeNull();
+    await vi.advanceTimersByTimeAsync(1000);
+    await result;
+    expect(error).toMatchObject({ kind: 'wrong-network' });
+  });
+
+  it('speaks of "your wallet" for a connected wallet', async () => {
+    const request = vi.fn(async ({ method }: { method: string }) => {
+      if (method === 'eth_chainId') return 8453;
+      throw rpcError(4001);
+    });
+    await expect(ensureWalletChain({ request }, 'mainnet', 'wallet')).rejects.toThrow(
+      'Your wallet is on network 8453. Switch your wallet to LUKSO and try again.'
+    );
   });
 });
 

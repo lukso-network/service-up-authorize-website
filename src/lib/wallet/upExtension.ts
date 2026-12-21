@@ -183,19 +183,38 @@ export async function readWalletChainId(provider: Eip1193Provider): Promise<numb
   throw new Error(`The wallet returned an invalid chain id: ${String(r)}`);
 }
 
+/** How often and how long to re-read the chain after the wallet accepted a switch. */
+const CHAIN_POLL_INTERVAL_MS = 250;
+const CHAIN_POLL_TIMEOUT_MS = 5000;
+
+/** The `wrong-network` error: names the wallet's chain and asks the user to switch it to `network`. */
+export function wrongNetworkError(
+  walletChainId: number | null,
+  network: NetworkId,
+  wallet: 'extension' | 'wallet' = 'extension'
+): UpImportError {
+  const [name, target] =
+    wallet === 'extension' ? ['Your UP Browser Extension', 'the extension'] : ['Your wallet', 'your wallet'];
+  return new UpImportError(
+    `${name} is on ${chainLabel(walletChainId)}. Switch ${target} to ${chainLabel(CHAIN_IDS[network])} and try again.`,
+    'wrong-network'
+  );
+}
+
 /**
- * Make sure the extension is on the profile's network before up_import
+ * Make sure the wallet is on the profile's network before up_import
  * (the extension checks the profile on its current network). Switches when
- * needed and reads the chain again; throws a `wrong-network` UpImportError
- * telling the user to switch manually otherwise.
+ * needed and waits until the wallet reports the new chain: the extension
+ * answers the switch request before it has changed the network. Throws a
+ * `wrong-network` UpImportError telling the user to switch manually otherwise.
  */
-export async function ensureWalletChain(provider: Eip1193Provider, network: NetworkId): Promise<void> {
+export async function ensureWalletChain(
+  provider: Eip1193Provider,
+  network: NetworkId,
+  wallet: 'extension' | 'wallet' = 'extension'
+): Promise<void> {
   const wanted = CHAIN_IDS[network];
-  const fail = (now: number | null) =>
-    new UpImportError(
-      `Your UP Browser Extension is on ${chainLabel(now)}. Switch the extension to ${chainLabel(wanted)} and try again.`,
-      'wrong-network'
-    );
+  const fail = (now: number | null) => wrongNetworkError(now, network, wallet);
   let before: number;
   try {
     before = await readWalletChainId(provider);
@@ -208,13 +227,18 @@ export async function ensureWalletChain(provider: Eip1193Provider, network: Netw
   } catch {
     throw fail(before);
   }
-  let after: number | null = null;
-  try {
-    after = await readWalletChainId(provider);
-  } catch {
-    // reported below
+  const deadline = Date.now() + CHAIN_POLL_TIMEOUT_MS;
+  for (;;) {
+    let now: number | null = null;
+    try {
+      now = await readWalletChainId(provider);
+    } catch {
+      // read again until the deadline, then reported as unknown
+    }
+    if (now === wanted) return;
+    if (Date.now() >= deadline) throw fail(now);
+    await new Promise((resolve) => setTimeout(resolve, CHAIN_POLL_INTERVAL_MS));
   }
-  if (after !== wanted) throw fail(after);
 }
 
 // ============================================================================
